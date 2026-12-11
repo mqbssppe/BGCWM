@@ -15,10 +15,10 @@ git clone https://github.com/mqbssppe/BGCWM.git
 cd BGCWM
 Rscript example_simulated_data.R
 ```
-The plots are saved to `output/`.
 
-![Plot 1](output/plot1.png)
-![Plot 2](output/plot2.png)
+Rendered example, with code, printed summaries and plots:
+[`example_simulated_data.md`](example_simulated_data.md)
+
 
 
 ### See also the example `script_real_data.R` for running our method to the real dataset used in our paper.
