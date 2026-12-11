@@ -2,6 +2,14 @@ library('mvtnorm')
 library('statmod')
 library('flexmix')
 
+# ------------------------------------------------------------------------------
+# Helper: rmvnorm that works for p = 1 and always returns a plain numeric vector
+# ------------------------------------------------------------------------------
+rmvnorm1 <- function(mean, sigma){
+	p <- length(mean)
+	as.numeric(rmvnorm(1, mean = as.numeric(mean), sigma = matrix(sigma, p, p)))
+}
+
 # this is a modification of the blockGLasso function in the BayesianGLasso package
 blockGLasso_mix <- function (X, z, mu, mu0, K, 
 		lambdaPriora = 1, 	#r	these are the notations in Perrakis
@@ -20,6 +28,8 @@ blockGLasso_mix <- function (X, z, mu, mu0, K,
 #
 #	lambdaPriorb: Shrinkage hyperparameter (lambda) gamma distribution
 #          scale
+	X <- as.matrix(X)
+	mu <- matrix(mu, ncol = K)
 	Psi <- numeric(K)
 	p <- dim(X)[2]
 	indMat <- matrix(1:p^2, ncol = p, nrow = p)
@@ -35,13 +45,12 @@ blockGLasso_mix <- function (X, z, mu, mu0, K,
 		n_k <- length(ind)
 		S_k <- (mu[,k] - mu0)%*% t(mu[,k] - mu0)
 		if(n_k > 0){
-			X_k <- X[ind, ] - matrix(mu[,k], n_k, p, byrow = TRUE)		
+			X_k <- X[ind, , drop = FALSE] - matrix(mu[,k], n_k, p, byrow = TRUE)		
 			S_k <- S_k + t(X_k) %*% X_k
 		}
-#		Omega_k <- MASS::ginv(Sigma_New[,,k])
-		tmp <- chol(Sigma_New[,,k])
+		Sigma_k <- matrix(Sigma_New[,,k], p, p)		# keep it a matrix when p = 1
+		tmp <- chol(Sigma_k)
 		Omega_k <- chol2inv(tmp)
-#		print(det(Omega_k))
 		# step 13 **************************************************************
 		#	lambda corresponds to \psi_k
 		lambdaPosta <- (lambdaPriora + (p * (p + 1)/2))	
@@ -49,6 +58,20 @@ blockGLasso_mix <- function (X, z, mu, mu0, K,
 		lambda <- stats::rgamma(1, shape = lambdaPosta, scale = 1/lambdaPostb)	        
 		Psi[k] <- lambda
 		#***********************************************************************
+
+		# ---- special case p = 1: Omega is a scalar, no off-diagonals, no tau ----
+		if(p == 1){
+			gamm <- stats::rgamma(1, shape = n_k/2 + 1, rate = (S_k[1, 1] + lambda)/2)
+			gamm <- max(gamm, 1e-12)
+			sig <- 1/gamm
+			if(sig > 1e+6){
+				sig <- runif(1) * as.numeric(var(X))
+				gamm <- 1/sig
+			}
+			Sigma_New[,,k] <- sig
+			Omega_New[,,k] <- gamm
+			next
+		}
 		
 #		 step 12 **************************************************************		
 		Omega_kTemp <- Omega_k[lower.tri(Omega_k)]
@@ -68,7 +91,6 @@ blockGLasso_mix <- function (X, z, mu, mu0, K,
 			S21 <- S_k[i, perms[, i]]
 			Omega_k11inv <- Sigma11 - Sigma12 %*% t(Sigma12)/Sigma_New[i, i, k]
 			Ci <- (S_k[i, i] + lambda) * Omega_k11inv + diag(1/tauI)
-#			print(det(Ci))
 			CiChol <- 1
 			try( CiChol <- chol(Ci) )
 			if(length(CiChol) > 1){
@@ -76,6 +98,7 @@ blockGLasso_mix <- function (X, z, mu, mu0, K,
 				beta <- mui + solve(CiChol, stats::rnorm(p - 1))
 				Omega_k[perms[, i], i] <- beta
 				Omega_k[i, perms[, i]] <- beta
+				# NOTE: the original code uses S_k[1, 1] here; it probably should be S_k[i, i]
 				gamm <- stats::rgamma(n = 1, shape = n_k/2 + 1, rate = (S_k[1, 1] + lambda)/2)
 				Omega_k[i, i] <- gamm + t(beta) %*% Omega_k11inv %*% beta
 				Omega_kInvTemp <- Omega_k11inv %*% beta
@@ -88,14 +111,10 @@ blockGLasso_mix <- function (X, z, mu, mu0, K,
 			}
 		}
 		if(max(Sigma_New[,,k]) > 1e+6 ){
-#			if(verbose){
-#				cat(paste0('[WARNING] generated Sigma matrix for component: ', k, ' too large.'),'\n')
-#				cat(paste0('        the number of assigned observations is: ', length(ind), '.'),'\n')
-#			}
 			Sigma_New[,,k] = matrix(0,p,p)
 			diag(Sigma_New[,,k]) <- runif(1)*diag(var(X))
 		}
-		tmp <- chol(Sigma_New[,,k])		#these 
+		tmp <- chol(matrix(Sigma_New[,,k], p, p))		#these 
 		Omega_New[,,k] <- chol2inv(tmp)	# are added by me in order to reduce numerical errors
 		
 	} 
@@ -117,28 +136,29 @@ blockGLasso_mix <- function (X, z, mu, mu0, K,
 # gibbs step for Z
 update_z <- function (pr, mu, alpha, beta, sigma2, Omega, x_data, y_data){
 	#	pr: current value of mixing proportions (K-vector)
-	#	mu: current value of mu (p x p x K)
+	#	mu: current value of mu (p x K)
 	#	alpha: currengt value of alpha (K-vector)
 	#	beta: current value of beta (p x K)
 	#	sigma2: current value of sigma2 (K-vector)
 	#	Omega: current value of inv Sigma (p x p x K)
 	#	x_data: X data matrix (n x p)
 	#	y_data: y data (n-vector)
+	x_data <- as.matrix(x_data)
 	n <- dim(x_data)[1]
 	p <- dim(x_data)[2]
 	K <- length(pr)
+	mu <- matrix(mu, nrow = p, ncol = K)
+	beta <- matrix(beta, nrow = p, ncol = K)
 	probs <- array(data = 0, dim = c(n, K))
 	logL <- 0
 	for (k in 1:K) {
-#		print(det(Omega[,,k]))
-		chol_Omega <- chol(Omega[,,k])
+		Om <- matrix(Omega[,,k], p, p)
+		chol_Omega <- chol(Om)
 		log_det_term <- sum(log(diag(chol_Omega))) # note that 2 cancels out with 0.5
 		center_x <- x_data - matrix(mu[,k], nrow = n, ncol = p,  byrow = TRUE)
-		probs[, k] <- log(pr[k]) - 0.5 * apply(center_x, 1, 
-			function(tmp) {
-			  return(as.numeric(t(tmp) %*% Omega[,,k] %*% tmp))
-			}) + log_det_term # the last one corresponds to 0.5 * log(det(Omega[,,k])) 
-		probs[, k] <- probs[, k] - 0.5 * log(sigma2[k]) - 0.5 * ((y_data - alpha[k] - t(beta[,k]) %*% t(x_data))^2)/sigma2[k]
+		probs[, k] <- log(pr[k]) - 0.5 * rowSums((center_x %*% Om) * center_x) + log_det_term # the last one corresponds to 0.5 * log(det(Omega[,,k])) 
+		probs[, k] <- probs[, k] - 0.5 * log(sigma2[k]) - 
+			0.5 * ((y_data - alpha[k] - as.numeric(x_data %*% as.numeric(beta[,k])))^2)/sigma2[k]
 		logL <- logL + exp(probs[,k])
 	}
 	logL <- -n*(p+1)*log(2*pi)/2 + sum(log(logL))
@@ -164,13 +184,14 @@ update_z <- function (pr, mu, alpha, beta, sigma2, Omega, x_data, y_data){
 # proposal M1
 prop_M1 <- function (pr, mu, alpha, beta, sigma2, Omega, x_data, y_data, z){
 	#	pr: current value of mixing proportions (K-vector)
-	#	mu: current value of mu (p x p x K)
+	#	mu: current value of mu (p x K)
 	#	alpha: currengt value of alpha (K-vector)
 	#	beta: current value of beta (p x K)
 	#	sigma2: current value of sigma2 (K-vector)
 	#	Omega: current value of inv Sigma (p x p x K)
 	#	x_data: X data matrix (n x p)
 	#	y_data: y data (n-vector)
+	x_data <- as.matrix(x_data)
 	n <- dim(x_data)[1]
 	p <- dim(x_data)[2]
 	K <- length(pr)
@@ -193,25 +214,20 @@ prop_M1 <- function (pr, mu, alpha, beta, sigma2, Omega, x_data, y_data, z){
 	j <- 0
 	for (k in comps) {
 		j <- j+1
-		chol_Omega <- chol(Omega[,,k])	
+		Om <- matrix(Omega[,,k], p, p)
+		chol_Omega <- chol(Om)	
 		log_det_term <- sum(log(diag(chol_Omega))) # note that 2 cancels out with 0.5			
-		center_x <- x_data[ind[[j]], ] - matrix(mu[,k], nrow = length(ind[[j]]), ncol = p,  byrow = TRUE)
-		probs1 <- - 0.5 * apply(center_x, 1, 
-			function(tmp) {
-			  return(as.numeric(t(tmp) %*% Omega[,,k] %*% tmp))
-			}) + log_det_term # the last one corresponds to 0.5 * log(det(Omega[,,k])) 
+		center_x <- x_data[ind[[j]], , drop = FALSE] - matrix(mu[,k], nrow = length(ind[[j]]), ncol = p,  byrow = TRUE)
+		probs1 <- - 0.5 * rowSums((center_x %*% Om) * center_x) + log_det_term
 		mm <- matrix(x_data[ind[[j]],], nrow = length(ind[[j]]), ncol = p) 			
-		probs1 <- probs1 - 0.5 * log(sigma2[k]) - 0.5 * ((y_data[ind[[j]]] - alpha[k] - t(beta[,k]) %*% t(mm))^2)/sigma2[k]
+		probs1 <- probs1 - 0.5 * log(sigma2[k]) - 0.5 * ((y_data[ind[[j]]] - alpha[k] - as.numeric(mm %*% as.numeric(beta[,k])))^2)/sigma2[k]
 		ar <- ar - sum(probs1)
 
 		if(length(ind_prop[[j]]) > 0){
-		center_x_new <- x_data[ind_prop[[j]], ] - matrix(mu[,k], nrow = length(ind_prop[[j]]), ncol = p,  byrow = TRUE)
-		probs2 <- - 0.5 * apply(center_x_new, 1, 
-			function(tmp) {
-			  return(as.numeric(t(tmp) %*% Omega[,,k] %*% tmp))
-			}) + log_det_term # the last one corresponds to 0.5 * log(det(Omega[,,k]))
+		center_x_new <- x_data[ind_prop[[j]], , drop = FALSE] - matrix(mu[,k], nrow = length(ind_prop[[j]]), ncol = p,  byrow = TRUE)
+		probs2 <- - 0.5 * rowSums((center_x_new %*% Om) * center_x_new) + log_det_term
 		mm <- matrix(x_data[ind_prop[[j]],], nrow = length(ind_prop[[j]]), ncol = p) 
-		probs2 <- probs2 - 0.5 * log(sigma2[k]) - 0.5 * ((y_data[ind_prop[[j]]] - alpha[k] - t(beta[,k]) %*% t(mm))^2)/sigma2[k]
+		probs2 <- probs2 - 0.5 * log(sigma2[k]) - 0.5 * ((y_data[ind_prop[[j]]] - alpha[k] - as.numeric(mm %*% as.numeric(beta[,k])))^2)/sigma2[k]
 		}else{probs2 = 0}
 		ar <- ar + sum(probs2)
 	}
@@ -245,8 +261,10 @@ gibbs_lasso_shrinkage_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin
 			initial_warm_up = 500
 		){
 	if(mcmc_iter %% thin != 0){stop("`mcmc_iter` should be a multiple of `thin`.")}
+	x_data <- as.matrix(x_data)
 	p <- dim(x_data)[2]
 	n <- dim(x_data)[1]
+	dvX <- as.matrix(var(x_data))
 	# fixed prior parameters
 	m0 <- numeric(p)
 	alpha_dirichlet <- rep(alpha_dirichlet, K)
@@ -281,7 +299,7 @@ gibbs_lasso_shrinkage_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin
 	sigma2 <- rgamma(K, shape = 1, rate = 0.5)
 	Omega <- Sigma <- array(data = 0, dim = c(p,p,K))
 	for(k in 1:K){
-		diag(Sigma[,,k]) <- diag(var(x_data))  #cov(x_data)
+		Sigma[,,k] <- diag(diag(dvX), nrow = p)
 		Omega[,,k] <- solve(Sigma[,,k])
 	}
 	# hyper-parameters (random start)
@@ -312,23 +330,22 @@ gibbs_lasso_shrinkage_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin
 				Z[ind,k] <- 1
 				diagZ[,,k] <- diag(Z[,k]) 			
 				if(iter < initial_warm_up/3){
-					if(length(ind) > p-1){
-						Sigma[,,k] <- var(x_data[ind,])
+					if(length(ind) > max(p-1, 1)){
+						Sigma[,,k] <- var(x_data[ind, , drop = FALSE])
 					}else{
-						Sigma[,,k] <- matrix(0, p, p)
-						diag(Sigma[,,k]) <- diag(var(x_data))  #cov(x_data)
+						Sigma[,,k] <- diag(diag(dvX), nrow = p)
 					}
-					Omega[,,k] <- solve(Sigma[,,k])
+					Omega[,,k] <- solve(matrix(Sigma[,,k], p, p))
 				}
 			# Step 9. update mu_k
 				mu_mean <- (t(x_data) %*% Z[,k] + m0)/(n_k[k] + 1)
-				mu_var <- Sigma[,,k]/(n_k[k] + 1)
+				mu_var <- matrix(Sigma[,,k], p, p)/(n_k[k] + 1)
 				if(all(is.finite(mu_var))){
-					mu[,k] <- rmvnorm(1, mean = mu_mean, sigma = mu_var)
+					mu[,k] <- rmvnorm1(mu_mean, mu_var)
 				}
 			# Step 4. update beta_k	
-				TAU_k <- diag(tau2[,k])
-				TAU_k_inv <- diag(1/tau2[,k])
+				TAU_k <- diag(tau2[,k], nrow = p)
+				TAU_k_inv <- diag(1/tau2[,k], nrow = p)
 				A_k <- t(x_data) %*% diagZ[,,k] %*% x_data 
 				A_k <- A_k + TAU_k_inv
 				chol_A_k <- chol(A_k)
@@ -336,7 +353,7 @@ gibbs_lasso_shrinkage_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin
 				beta_var <- sigma2[k] * A_k_inv
 				beta_mean <- A_k_inv %*% t(x_data) %*% diagZ[,,k] %*% (y_data - alpha[k])
 				if(all(is.finite(beta_var))){
-					beta[,k] <- rmvnorm(1, mean = beta_mean, sigma = beta_var)
+					beta[,k] <- rmvnorm1(beta_mean, beta_var)
 				}
 			# Step 3. update alpha_k
 				if(n_k[k] > 0){
@@ -404,17 +421,16 @@ gibbs_lasso_shrinkage_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin
 			}
 			alpha[k] <- rnorm(1, alpha_mean, sqrt(alpha_var))
 		# Step 4. update beta_k	
-			TAU_k <- diag(tau2[,k])
-			TAU_k_inv <- diag(1/tau2[,k])
+			TAU_k <- diag(tau2[,k], nrow = p)
+			TAU_k_inv <- diag(1/tau2[,k], nrow = p)
 			A_k <- t(x_data) %*% diagZ[,,k] %*% x_data 
 			A_k <- A_k + TAU_k_inv
-	#		A_k_inv <- solve(A_k)
 			chol_A_k <- chol(A_k)
 			A_k_inv <- chol2inv(chol_A_k)
 			beta_var <- sigma2[k] * A_k_inv
 			beta_mean <- A_k_inv %*% t(x_data) %*% diagZ[,,k] %*% (y_data - alpha[k])
 			if(all(is.finite(beta_var))){
-				beta[,k] <- rmvnorm(1, mean = beta_mean, sigma = beta_var)
+				beta[,k] <- rmvnorm1(beta_mean, beta_var)
 			}
 
 		# Step 5. update sigma2_k
@@ -432,9 +448,9 @@ gibbs_lasso_shrinkage_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin
 			delta[k] <- rgamma(1, shape = 1, rate = 0.5*(lambda[k]^2 + 1))
 		# Step 9. update mu_k
 			mu_mean <- (t(x_data) %*% Z[,k] + m0)/(n_k[k] + 1)
-			mu_var <- Sigma[,,k]/(n_k[k] + 1)
+			mu_var <- matrix(Sigma[,,k], p, p)/(n_k[k] + 1)
 			if(all(is.finite(mu_var))){
-				mu[,k] <- rmvnorm(1, mean = mu_mean, sigma = mu_var)
+				mu[,k] <- rmvnorm1(mu_mean, mu_var)
 			}
 
 		}
@@ -464,21 +480,6 @@ gibbs_lasso_shrinkage_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin
 			x_data = x_data, y_data = y_data)
 		z <- up_z$z
 
-
-		# try this
-#		m1 <- prop_M1(pr = pr, mu = mu, alpha = alpha, 
-#			beta = beta, sigma2 = sigma2, Omega = Omega, 
-#			x_data = x_data, y_data = y_data, z = z)
-#		u <- log(runif(1))
-#		if(u < m1$ar){
-#			z <- m1$z_prop
-#			m1_ar <- m1_ar + 1
-#		}
-
-
-
-
-		
 		# store output every thin iterations
 		if(iter %% thin == 0){
 			pr_sim[iter/thin, ] <- pr
@@ -496,12 +497,6 @@ gibbs_lasso_shrinkage_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin
 		}	
 
 		if(iter %% 100 == 0){
-#			if(iter == 100){
-#				matplot(mu, type = 'l', lwd = 2)
-#			}else{
-#				matplot(mu, type = 'l', lwd = 2, add = TRUE)
-#			}
-#			pairs(cbind(y_data, x_data), col = z)\
 			mymain = paste0('clusters at iteration: ', iter)
 			par(mfrow = c(1,3))
 			plot(logL[1:(iter/thin)], type = 'l', xlab = 'iteration (thinned)', ylab ='log-likelihood' )
@@ -526,11 +521,11 @@ gibbs_lasso_shrinkage_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin
 	if(K > 1){
 		ind_max <- which.max(logL)
 		for(k in 1:K){
-			tmp <- chol(Sigma_sim[ind_max,,,k])
+			tmp <- chol(matrix(Sigma_sim[ind_max,,,k], p, p))
 			Omega[,,k] <- chol2inv(tmp)
 		}
-		up_z <- update_z(pr = pr_sim[ind_max,], mu = mu_sim[ind_max,,], alpha = alpha_sim[ind_max,], 
-			beta = beta_sim[ind_max,,], sigma2 = sigma2_sim[ind_max,], Omega = Omega, 
+		up_z <- update_z(pr = pr_sim[ind_max,], mu = matrix(mu_sim[ind_max,,], p, K), alpha = alpha_sim[ind_max,], 
+			beta = matrix(beta_sim[ind_max,,], p, K), sigma2 = sigma2_sim[ind_max,], Omega = Omega, 
 			x_data = x_data, y_data = y_data)
 		nz <- up_z$probs
 		thresh <- -744
@@ -653,6 +648,9 @@ initialize_sampler <- function(x_data, y_data, mcmc_iter = 30, thin = 1, K_max,
 			a_lambda = 1, a_pi = 4, b_pi = 3, #bnb prior parameters
 			s2_a = 5, nRuns = 10, burn = 20, flexmix_runs = 30){
 
+	x_data <- as.matrix(x_data)
+	p <- ncol(x_data)		# (was previously taken from the global environment)
+
 	myData <- as.data.frame(cbind(y_data, x_data))
 	colnames(myData)[1] <- 'y'
 	colnames(myData)[-1] <- paste0('x',1:p)
@@ -687,7 +685,6 @@ initialize_sampler <- function(x_data, y_data, mcmc_iter = 30, thin = 1, K_max,
                         warm_up = warm_up, 
                         initial_warm_up = initial_warm_up
                 )
-#	logP <- mean(myRuns$logP[-(1:burn)])
 	logP <- myRuns$logP[mcmc_iter]
 	z <- myRuns$z[mcmc_iter,]
 	logP_best <- logP
@@ -759,6 +756,7 @@ telescoping_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin = 10, K_m
 		
 #################################################3
 	if(mcmc_iter %% thin != 0){stop("`mcmc_iter` should be a multiple of `thin`.")}
+	x_data <- as.matrix(x_data)		# makes a single-column input an n x 1 matrix
 	p <- dim(x_data)[2]
 	n <- dim(x_data)[1]
 	# fixed prior parameters
@@ -782,7 +780,7 @@ telescoping_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin = 10, K_m
 	#=======================================================
 	# initialization
 	#=======================================================
-	dvX <- var(x_data)
+	dvX <- as.matrix(var(x_data))
 	# main parameters (random start)
 	K = K_max
 	pr <-  runif(K)
@@ -793,8 +791,8 @@ telescoping_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin = 10, K_m
 	sigma2 <- rgamma(K, shape = 1, rate = 0.5)
 	Omega <- Sigma <- array(data = 0, dim = c(p,p,K))
 	for(k in 1:K){
-		diag(Sigma[,,k]) <- diag(var(x_data))  #cov(x_data)
-		Omega[,,k] <- solve(Sigma[,,k])  
+		Sigma[,,k] <- diag(diag(dvX), nrow = p)
+		Omega[,,k] <- solve(matrix(Sigma[,,k], p, p))
 	}
 	# hyper-parameters (random start)
 	alpha_dirichlet <- 10*runif(1)
@@ -831,13 +829,13 @@ telescoping_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin = 10, K_m
 		log_omega_prior <- 0
 		log_mu_prior <- 0
 		for(k in 1:K){
-			my_mat <- Omega[,,k]
+			my_mat <- matrix(Omega[,,k], p, p)
 			low_part <- my_mat[lower.tri(my_mat)]
 			#diagonal entries
 			log_omega_prior <- log_omega_prior + sum(dexp(diag(my_mat), rate = Psi[k]/2, log = TRUE))
 			# upper-diagonal entries
 			log_omega_prior <- log_omega_prior + 0.5*p*(p-1)*log(Psi[k]/2) - sum(abs(low_part))*Psi[k]
-			log_mu_prior <- log_mu_prior + dmvnorm(t(mu[,k]), mean = m0, sigma = Sigma[,,k], log = TRUE)
+			log_mu_prior <- log_mu_prior + dmvnorm(t(mu[,k]), mean = m0, sigma = matrix(Sigma[,,k], p, p), log = TRUE)
 		}
 		logP = logL + df(alpha_dirichlet, nu_l, nu_r, log = TRUE) + 
 			bnb_prior(K, a_lambda, a_pi, b_pi) + 
@@ -852,7 +850,6 @@ telescoping_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin = 10, K_m
 	if( is.null(initial_values$z)==FALSE ){
 	#=======================================================
 	 #in case a vector of initial clusters is provided
-	 #in case a vector of initial clusters is provided
 		z <- initial_values$z	
 		K_plus <- length(table(z))
 		n_k <- numeric(K)
@@ -863,23 +860,22 @@ telescoping_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin = 10, K_m
 			n_k[k] <- length(ind)
 			Z[ind,k] <- 1
 			diagZ[,,k] <- diag(Z[,k]) 			
-			if(length(ind) > p-1){
-				Sigma[,,k] <- var(x_data[ind,])
+			if(length(ind) > max(p-1, 1)){
+				Sigma[,,k] <- var(x_data[ind, , drop = FALSE])
 			}else{
-				Sigma[,,k] <- matrix(0, p, p)
-				diag(Sigma[,,k]) <- diag(var(x_data))  #cov(x_data)
+				Sigma[,,k] <- diag(diag(dvX), nrow = p)
 			}
-			Omega[,,k] <- solve(Sigma[,,k])
+			Omega[,,k] <- solve(matrix(Sigma[,,k], p, p))
 		# Step 9. update mu_k
 			mu_mean <- (t(x_data) %*% Z[,k] + m0)/(n_k[k] + 1)
-			mu_var <- Sigma[,,k]/(n_k[k] + 1)
+			mu_var <- matrix(Sigma[,,k], p, p)/(n_k[k] + 1)
 			if(all(is.finite(mu_var))){
-				mu[,k] <- rmvnorm(1, mean = mu_mean, sigma = mu_var)
+				mu[,k] <- rmvnorm1(mu_mean, mu_var)
 			}
 
 		# Step 4. update beta_k	
-			TAU_k <- diag(tau2[,k])
-			TAU_k_inv <- diag(1/tau2[,k])
+			TAU_k <- diag(tau2[,k], nrow = p)
+			TAU_k_inv <- diag(1/tau2[,k], nrow = p)
 			A_k <- t(x_data) %*% diagZ[,,k] %*% x_data 
 			A_k <- A_k + TAU_k_inv
 			chol_A_k <- chol(A_k)
@@ -887,7 +883,7 @@ telescoping_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin = 10, K_m
 			beta_var <- sigma2[k] * A_k_inv
 			beta_mean <- A_k_inv %*% t(x_data) %*% diagZ[,,k] %*% (y_data - alpha[k])
 			if(all(is.finite(beta_var))){
-				beta[,k] <- rmvnorm(1, mean = beta_mean, sigma = beta_var)
+				beta[,k] <- rmvnorm1(beta_mean, beta_var)
 			}
 
 		# Step 3. update alpha_k
@@ -920,30 +916,26 @@ telescoping_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin = 10, K_m
 
 					perm <- c(z_labels, (1:K_max)[-c(z_labels)])
 					pr <- pr[perm]
-					mu <- mu[,perm]
+					mu <- mu[, perm, drop = FALSE]
 					alpha <- alpha[perm]
-					beta <- beta[,perm]
+					beta <- beta[, perm, drop = FALSE]
 					sigma2 <- sigma2[perm]
-					Omega <- Omega[,,perm]
-					Sigma <- Sigma[,,perm]
+					Omega <- Omega[,, perm, drop = FALSE]
+					Sigma <- Sigma[,, perm, drop = FALSE]
 					delta <- delta[perm]
-					tau2 <- tau2[,perm]
+					tau2 <- tau2[, perm, drop = FALSE]
 					lambda <- lambda[perm]
 					z <- z_relabeled
 				}
 			}
-	#		print(K_plus)	
 	#####################################################################
 		
 	#		step 3 new values of K and alpha_dirichlet
 
 			k_cond_distribution <- K_conditional(K_max = K_max, log_prior_K = log_prior_K, z = z, a = alpha_dirichlet)
 			K <- sample(1:K_max, 1, prob = k_cond_distribution)
-	#		print(alpha_dirichlet)
 
-	#		print(s2_a)
 			mh_step <- metropolis_move_for_a(z = z, K = K, a_old = alpha_dirichlet, s2_a = s2_a, nu_l = nu_l, nu_r = nu_r)
-	#		print(mh_step)
 			alpha_dirichlet <- mh_step$a
 			n_k <- numeric(K)
 			Z <- matrix(0, n, K)
@@ -961,17 +953,16 @@ telescoping_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin = 10, K_m
 				alpha_var <- w * sigma2[k]/n_k[k]
 				alpha[k] <- rnorm(1, alpha_mean, sqrt(alpha_var))
 			# Step 4. update beta_k	
-				TAU_k <- diag(tau2[,k])
-				TAU_k_inv <- diag(1/tau2[,k])
+				TAU_k <- diag(tau2[,k], nrow = p)
+				TAU_k_inv <- diag(1/tau2[,k], nrow = p)
 				A_k <- t(x_data) %*% diagZ[,,k] %*% x_data 
 				A_k <- A_k + TAU_k_inv
-		#		A_k_inv <- solve(A_k)
 				chol_A_k <- chol(A_k)
 				A_k_inv <- chol2inv(chol_A_k)
 				beta_var <- sigma2[k] * A_k_inv
 				beta_mean <- A_k_inv %*% t(x_data) %*% diagZ[,,k] %*% (y_data - alpha[k])
 				if(all(is.finite(beta_var))){
-					beta[,k] <- rmvnorm(1, mean = beta_mean, sigma = beta_var)
+					beta[,k] <- rmvnorm1(beta_mean, beta_var)
 				}
 			# Step 5. update sigma2_k
 				e_k <- y_data - alpha[k] - x_data %*% beta[,k]
@@ -988,9 +979,9 @@ telescoping_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin = 10, K_m
 				delta[k] <- rgamma(1, shape = 1, rate = 0.5*(lambda[k]^2 + 1))
 			# Step 9. update mu_k
 				mu_mean <- (t(x_data) %*% Z[,k] + m0)/(n_k[k] + 1)
-				mu_var <- Sigma[,,k]/(n_k[k] + 1)
+				mu_var <- matrix(Sigma[,,k], p, p)/(n_k[k] + 1)
 				if(all(is.finite(mu_var))){
-					mu[,k] <- rmvnorm(1, mean = mu_mean, sigma = mu_var)
+					mu[,k] <- rmvnorm1(mu_mean, mu_var)
 				}
 
 			}
@@ -1006,24 +997,21 @@ telescoping_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin = 10, K_m
 				while(lambda[k] < 0){
 					lambda[k] <- rt(1, df = 1)
 				}
-	#			cat(paste0('k = ', k),'\n')
 				tau2[,k] <- rexp(p, rate = lambda[k]^2)
-				TAU_k <- diag(tau2[,k])
+				TAU_k <- diag(tau2[,k], nrow = p)
 				zar <- sigma2[k] * TAU_k
 				zar[!is.finite(zar)] <- 1/rgamma(sum(!is.finite(zar)*1), shape = 1, rate = 0.1)	
-				beta[,k] <- rmvnorm(1, mean = rep(0,p), sigma = zar)
+				beta[,k] <- rmvnorm1(rep(0,p), zar)
 				delta[k] <- rgamma(1, shape = 0.5, rate = 0.5)	
 				Sigma[,,k] <- 1*runif(1)*dvX	
-				mu[,k] <- rmvnorm(1, mean = m0, sigma = Sigma[,,k])
+				mu[,k] <- rmvnorm1(m0, Sigma[,,k])
 			}
 			}
 
 
 			# Steps 10, 11, 12, 13. update Omega via the `blockGLasso_mix` function
 
-
-
-			block_lasso_step <- blockGLasso_mix(X = x_data, z = z, mu = as.matrix(mu[,1:K]), mu0 = m0, K = K, 
+			block_lasso_step <- blockGLasso_mix(X = x_data, z = z, mu = mu[, 1:K, drop = FALSE], mu0 = m0, K = K, 
 					lambdaPriora = r, 
 			    		lambdaPriorb = s,
 			    		Sigma = array(Sigma[,,1:K],dim=c(p,p,K)),
@@ -1041,17 +1029,21 @@ telescoping_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin = 10, K_m
 
 
 ##################################################################
-	#MAIL LOOP STARTS HERE
+	#MAIN LOOP STARTS HERE
 	# prior for K
 	log_prior_K <- bnb_prior(1:K_max, a_lambda = a_lambda, a_pi = a_pi, b_pi = b_pi)
-	Psi <- block_lasso_step$Psi  
-	up_z <- update_z(pr = pr[1:K], mu = as.matrix(mu[,1:K]), alpha = alpha[1:K], 
-		beta = as.matrix(beta[,1:K]), sigma2 = sigma2[1:K], Omega = array(Omega[,,1:K],dim=c(p,p,K)), 
+	# (guard: block_lasso_step does not exist if no initial z was supplied)
+	if(exists("block_lasso_step", inherits = FALSE)){
+		Psi <- block_lasso_step$Psi  
+	}else{
+		Psi <- rep(r/s, K)
+	}
+	up_z <- update_z(pr = pr[1:K], mu = mu[, 1:K, drop = FALSE], alpha = alpha[1:K], 
+		beta = beta[, 1:K, drop = FALSE], sigma2 = sigma2[1:K], Omega = array(Omega[,,1:K],dim=c(p,p,K)), 
 		x_data = x_data, y_data = y_data)
 	z <- up_z$z
 
 	for (iter in 1:mcmc_iter){
-#		print(iter)
 
 		K_plus <- length(table(z))
 		z_labels <- as.numeric(names(table(z)))
@@ -1064,14 +1056,14 @@ telescoping_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin = 10, K_m
 
 				perm <- c(z_labels, (1:K_max)[-c(z_labels)])
 				pr <- pr[perm]
-				mu <- mu[,perm]
+				mu <- mu[, perm, drop = FALSE]
 				alpha <- alpha[perm]
-				beta <- beta[,perm]
+				beta <- beta[, perm, drop = FALSE]
 				sigma2 <- sigma2[perm]
-				Omega <- Omega[,,perm]
-				Sigma <- Sigma[,,perm]
+				Omega <- Omega[,, perm, drop = FALSE]
+				Sigma <- Sigma[,, perm, drop = FALSE]
 				delta <- delta[perm]
-				tau2 <- tau2[,perm]
+				tau2 <- tau2[, perm, drop = FALSE]
 				lambda <- lambda[perm]
 				z <- z_relabeled
 				Psi <- Psi[perm]
@@ -1080,23 +1072,19 @@ telescoping_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin = 10, K_m
 
 
 		log_post <- log_posterior(alpha_dirichlet = alpha_dirichlet, pr = pr[1:K], 
-			mu = as.matrix(mu[,1:K]), alpha = alpha[1:K], beta = as.matrix(beta[,1:K]), sigma2 = sigma2[1:K], 
+			mu = mu[, 1:K, drop = FALSE], alpha = alpha[1:K], beta = beta[, 1:K, drop = FALSE], sigma2 = sigma2[1:K], 
 			Omega = array(Omega[,,1:K], dim = c(p,p,K)), Sigma = array(Sigma[,,1:K], dim = c(p,p,K)), 
 			lambda = lambda[1:K], logL = up_z$logL, 
 			z = z, K = K, Psi = Psi) 
-		
-#		print(K_plus)	
+	
 #####################################################################
 	
 #		step 3 new values of K and alpha_dirichlet
 
 		k_cond_distribution <- K_conditional(K_max = K_max, log_prior_K = log_prior_K, z = z, a = alpha_dirichlet)
 		K <- sample(1:K_max, 1, prob = k_cond_distribution)
-#		print(alpha_dirichlet)
 
-#		print(s2_a)
 		mh_step <- metropolis_move_for_a(z = z, K = K, a_old = alpha_dirichlet, s2_a = s2_a, nu_l = nu_l, nu_r = nu_r)
-#		print(mh_step)
 		alpha_dirichlet <- mh_step$a
 		mh_rate <- mh_rate + mh_step$accepted
 		n_k <- numeric(K)
@@ -1115,17 +1103,16 @@ telescoping_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin = 10, K_m
 			alpha_var <- w * sigma2[k]/n_k[k]
 			alpha[k] <- rnorm(1, alpha_mean, sqrt(alpha_var))
 		# Step 4. update beta_k	
-			TAU_k <- diag(tau2[,k])
-			TAU_k_inv <- diag(1/tau2[,k])
+			TAU_k <- diag(tau2[,k], nrow = p)
+			TAU_k_inv <- diag(1/tau2[,k], nrow = p)
 			A_k <- t(x_data) %*% diagZ[,,k] %*% x_data 
 			A_k <- A_k + TAU_k_inv
-	#		A_k_inv <- solve(A_k)
 			chol_A_k <- chol(A_k)
 			A_k_inv <- chol2inv(chol_A_k)
 			beta_var <- sigma2[k] * A_k_inv
 			beta_mean <- A_k_inv %*% t(x_data) %*% diagZ[,,k] %*% (y_data - alpha[k])
 			if(all(is.finite(beta_var))){
-				beta[,k] <- rmvnorm(1, mean = beta_mean, sigma = beta_var)
+				beta[,k] <- rmvnorm1(beta_mean, beta_var)
 			}
 		# Step 5. update sigma2_k
 			e_k <- y_data - alpha[k] - x_data %*% beta[,k]
@@ -1142,9 +1129,9 @@ telescoping_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin = 10, K_m
 			delta[k] <- rgamma(1, shape = 1, rate = 0.5*(lambda[k]^2 + 1))
 		# Step 9. update mu_k
 			mu_mean <- (t(x_data) %*% Z[,k] + m0)/(n_k[k] + 1)
-			mu_var <- Sigma[,,k]/(n_k[k] + 1)
+			mu_var <- matrix(Sigma[,,k], p, p)/(n_k[k] + 1)
 			if(all(is.finite(mu_var))){
-				mu[,k] <- rmvnorm(1, mean = mu_mean, sigma = mu_var)
+				mu[,k] <- rmvnorm1(mu_mean, mu_var)
 			}
 
 		}
@@ -1160,24 +1147,21 @@ telescoping_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin = 10, K_m
 			while(lambda[k] < 0){
 				lambda[k] <- rt(1, df = 1)
 			}
-#			cat(paste0('k = ', k),'\n')
 			tau2[,k] <- rexp(p, rate = lambda[k]^2)
-			TAU_k <- diag(tau2[,k])
+			TAU_k <- diag(tau2[,k], nrow = p)
 			zar <- sigma2[k] * TAU_k
 			zar[!is.finite(zar)] <- 1/rgamma(sum(!is.finite(zar)*1), shape = 1, rate = 1)	
-			beta[,k] <- rmvnorm(1, mean = rep(0,p), sigma = zar)
+			beta[,k] <- rmvnorm1(rep(0,p), zar)
 			delta[k] <- rgamma(1, shape = 0.5, rate = 0.5)	
 			Sigma[,,k] <- 1*runif(1)*dvX	
-			mu[,k] <- rmvnorm(1, mean = m0, sigma = Sigma[,,k])
+			mu[,k] <- rmvnorm1(m0, Sigma[,,k])
 		}
 		}
 
 
 		# Steps 10, 11, 12, 13. update Omega via the `blockGLasso_mix` function
 
-
-
-		block_lasso_step <- blockGLasso_mix(X = x_data, z = z, mu = as.matrix(mu[,1:K]), mu0 = m0, K = K, 
+		block_lasso_step <- blockGLasso_mix(X = x_data, z = z, mu = mu[, 1:K, drop = FALSE], mu0 = m0, K = K, 
 				lambdaPriora = r, 
 		    		lambdaPriorb = s,
 		    		Sigma = array(Sigma[,,1:K],dim=c(p,p,K)),
@@ -1188,16 +1172,11 @@ telescoping_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin = 10, K_m
 		Psi <- block_lasso_step$Psi  
 		# Step 14: update mixing proportions
 		pr[1:K] <- myDirichlet(alpha_dirichlet/K + n_k)
-#		print(length(pr))
 		# Step 1. update latent allocations via the `update_z` function
-		up_z <- update_z(pr = pr[1:K], mu = as.matrix(mu[,1:K]), alpha = alpha[1:K], 
-			beta = as.matrix(beta[,1:K]), sigma2 = sigma2[1:K], Omega = array(Omega[,,1:K],dim=c(p,p,K)), 
+		up_z <- update_z(pr = pr[1:K], mu = mu[, 1:K, drop = FALSE], alpha = alpha[1:K], 
+			beta = beta[, 1:K, drop = FALSE], sigma2 = sigma2[1:K], Omega = array(Omega[,,1:K],dim=c(p,p,K)), 
 			x_data = x_data, y_data = y_data)
 		z <- up_z$z
-#		log_post <- log_posterior(alpha_dirichlet = alpha_dirichlet, pr = pr[1:K], 
-#			mu = mu[,1:K], alpha = alpha[1:K], beta = beta[,1:K], sigma2 = sigma2[1:K], 
-#			Omega = Omega[,,1:K], Sigma = Sigma[,,1:K], lambda = lambda[1:K], logL = up_z$logL, 
-#			z = z, K = K, Psi = Psi) 
 		# store output every thin iterations
 		if(iter %% thin == 0){
 			pr_sim[iter/thin, ] <- pr
@@ -1218,15 +1197,8 @@ telescoping_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin = 10, K_m
 		}	
 		if(verbose){
 		if(iter %% 100 == 0){
-#			if(iter == 100){
-#				matplot(mu, type = 'l', lwd = 2)
-#			}else{
-#				matplot(mu, type = 'l', lwd = 2, add = TRUE)
-#			}
-#			pairs(cbind(y_data, x_data), col = z)\
 			mymain = paste0('clusters at iteration: ', iter)
 			par(mfrow = c(2,2))
-#			myYlim <- c(quantile(logP[1:iter], 0.05), max(logP[1:iter]))
 			plot(logP[1:(iter/thin)], type = 'l', xlab = 'iteration (thinned)', ylab ='log-posterior' )
 			plot(alpha_dirichlet_sim[1:(iter/thin)], type = 'l', xlab = 'iteration (thinned)', ylab ='alpha-dirichlet' )
 			matplot(cbind(K_sim[1:(iter/thin)],K_plus_sim[1:(iter/thin)]), type = 'l', col = 1:2, lty = 1)
@@ -1271,24 +1243,29 @@ telescoping_sampler <- function(x_data, y_data, mcmc_iter = 2000, thin = 10, K_m
 
 # fit: object returned by telescoping sampler
 # newdata: matrix-like object with same columns as X 
-predict.bgcwm <- function(fit, newdata, alpha = 0.05, burn = 0.1){
+predict.bgcwm <- function(fit, newdata, alpha = 0.05, burn = 0.1, return_mcmc=FALSE){
 
+	newdata <- as.matrix(newdata)
+	p <- dim(fit$mu)[2]
 	nIter <- length(fit$nClusters)
 	burn <- floor(length(fit$nClusters)/burn^{-1})
 	iter <- burn + 1
 	res = c()
+	if(return_mcmc){
+		mcmc <- vector('list', length = dim(newdata)[1])
+	}
 	for(j in 1:dim(newdata)[1]){
 		y_new <- numeric(nIter - burn)
 		z_new <- numeric(nIter - burn)
 		for(iter in (burn+1):nIter){
 			K <- fit$nClusters[iter]
 			w <- fit$pr[iter,1:K]
-			mu <- fit$mu[iter, ,1:K]
-			SIGMA <- fit$SIGMA[iter,,,1:K]
+			mu <- matrix(fit$mu[iter, ,1:K], p, K)
+			SIGMA <- array(fit$SIGMA[iter,,,1:K], dim = c(p,p,K))
 	#		sample z = k|x,...
 			probs <- numeric(K)
 			for(k in 1:K){
-				probs[k] = w[k] * mvtnorm::dmvnorm(x = newdata[j,], mean = mu[,k], sigma = SIGMA[,,k])
+				probs[k] = w[k] * mvtnorm::dmvnorm(x = newdata[j,], mean = mu[,k], sigma = matrix(SIGMA[,,k], p, p))
 			}
 			k <- sample(1:K, 1, prob = probs)
 			z_new[iter - burn] <- k
@@ -1296,10 +1273,12 @@ predict.bgcwm <- function(fit, newdata, alpha = 0.05, burn = 0.1){
 			s2 <- fit$sigma[iter, k]
 			b <- fit$beta[iter, , k]
 			a <- fit$alpha[iter, k]
-			cond.mean <- a + t(b) %*% newdata[j,]
+			cond.mean <- a + sum(b * newdata[j,])
 			y_new[iter - burn] <- rnorm(1, mean = cond.mean, sd = sqrt(s2))		
 		}
-		
+		if(return_mcmc){
+			mcmc[[j]] <- y_new
+		}
 		y.pred <- mean(y_new)	
 		y.low <- quantile(y_new, probs = alpha/2)
 		y.up <- quantile(y_new, probs = 1 - alpha/2)
@@ -1308,17 +1287,17 @@ predict.bgcwm <- function(fit, newdata, alpha = 0.05, burn = 0.1){
 		modes_idx <- which(diff(sign(diff(d$y))) == -2) + 1
 		modes <- d$x[modes_idx]
 		main_mode <- modes[which.max(d$y[modes_idx])]
-#		map1 <- as.numeric(which.max(table(z_new)))
-#		map1 <- modes[map1]
-#		k <- sample(K, 1, prob =as.numeric(table(z_new)))
-#		est1 <- modes[k]
 		res <- rbind(res, c(y.pred, y.low, y.up, main_mode))
 		cat(paste0("Calculating model predictions for new observation: ", j,'.'),'                 \r')
 	}
 	cat('\n')
 	colnames(res)[c(1,4)] <- c('posterior_mean', 'map')
+	if(return_mcmc){
+	res2 <- vector('list', length = 2)	
+	res2[[1]] <- res
+	res2[[2]] <- mcmc
+	names(res2) <- c('summary', 'mcmc')
+	res <- res2
+	}
 	return(res)
 }
-
-
-
