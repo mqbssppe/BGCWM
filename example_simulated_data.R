@@ -35,9 +35,9 @@ set.seed(1)
 	                r = 1,                  
 	                s = 10^{-2},
 	                sigma2_alpha = 10^3,
-	                a = 0.01,#0.01,
-	                b = 0.01,#0.01,
-	                verbose = TRUE,
+	                a = 0.01,
+	                b = 0.01,
+	                verbose = FALSE,
 	                initial_values = initial_values,
 	                nu_l = 6, nu_r = 3,     #dirichlet alpha prior parameters
 	                a_lambda = 1, a_pi = 4, b_pi = 3, #bnb prior parameters
@@ -140,5 +140,4 @@ rownames(b_summary) <- paste0('cluster_', 1:K_hat)
 print("Summary for regression slope term per cluster")
 print(b_summary)
 
-
-
+#rmarkdown::render("example_simulated_data.R", output_format = "github_document")
