@@ -47,11 +47,11 @@ set.seed(1)
 	        )
 
 #       plot of the sampled values of the number of clusters
-	png("output/plot1.png", width = 1200, height = 800, res = 150)
+#	png("output/plot1.png", width = 1200, height = 800, res = 150)
 	par(mfrow = c(1,1))
         matplot(cbind(fit$nComponents, fit$nClusters), lwd = 2, type = "l", col = 2:3, xlab = "iteration (x 10)", ylab = "")
         legend("topright", c("number of components", "number of clusters"), col = 2:3, lty = 1:2, lwd = 2)
-	dev.off()
+#	dev.off()
 	
 #       burn the first 1000 iterations (the chain is thinned every 10 iteration)
         burn <- 100
@@ -107,7 +107,7 @@ set.seed(1)
 #	draw data and estimated regression lines with estimated clusters       
         
 cols = c('#D55E00', '#0072B2', '#009E73', '#CC79A7')[1:K]     
-png("output/plot2.png", width = 1200, height = 800, res = 150)
+#png("output/plot2.png", width = 1200, height = 800, res = 150)
 plot(cbind(X[,1], y), pch = 19, cex = 0.7, col = adjustcolor(cols[z_hat], alpha.f = 0.6), xlab = "x", main = "BGCWM")
 for(k in 1:K_hat){
 	ind <- which(z_hat == k)
@@ -121,7 +121,7 @@ for(k in 1:K_hat){
 		col = adjustcolor(cols[k], alpha.f = 0.25), border = NA)
 	lines(xg, Xg %*% colMeans(bk), col = cols[k], lwd = 3)
 }
-dev.off()
+#dev.off()
 
 #	compute posterior summaries conditional on K = K_hat
 #	regression constant term per cluster
